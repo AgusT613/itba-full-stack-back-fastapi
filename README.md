@@ -4,7 +4,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.116%2B-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![SQLModel](https://img.shields.io/badge/SQLModel-0.0.24-brightgreen.svg)](https://sqlmodel.tiangolo.com/)
 [![Poetry](https://img.shields.io/badge/packaging-poetry-cyan.svg)](https://python-poetry.org/)
-[![Tests](https://img.shields.io/badge/tests-84%20passed-success.svg)]()
+[![Tests](https://img.shields.io/badge/tests-86%20passed-success.svg)]()
 
 > A fictitious homebanking backend web application built with **Python 3.13+** and **FastAPI**, developed as part of the **ITBA Full-Stack Web Development Course**.
 
@@ -22,6 +22,8 @@
   - [Installation](#installation)
   - [Environment Variables](#environment-variables)
   - [Running the Server](#running-the-server)
+    - [Running with Docker](#running-with-docker-)
+    - [Simulating Cold Starts with Docker](#simulating-cold-starts-with-docker)
 - [API Documentation](#-api-documentation)
   - [Interactive Docs](#interactive-docs)
   - [Endpoint Overview](#endpoint-overview)
@@ -203,8 +205,9 @@ itba_full_stack_back_fastapi/
 │   │   ├── loan_service.py     # LoanService & LoanServiceDep
 │   │   └── transfer_service.py # TransferService & TransferServiceDep
 │   ├── routers/                # Presentation layer (thin controllers)
-│   │   ├── routers.py          # Merges itbank and auth routers under /api
+│   │   ├── routers.py          # Merges health, itbank, and auth routers under /api
 │   │   └── api/
+│   │       ├── health.py       # /api/health (API + DB readiness check)
 │   │       ├── auth/           # /api/auth
 │   │       └── itbank/         # /api/itbank
 │   │           ├── public/     # /api/itbank/branch-offices
@@ -213,7 +216,7 @@ itba_full_stack_back_fastapi/
 │       ├── auth_user.py        # Token issuance, get_user, get_current_user, CurrentUserDep
 │       ├── password.py         # Argon2 password hashing and verification
 │       └── text_generation.py  # Alias generator, account number generator, FakerDep
-└── tests/                      # Automated test suite (84 tests)
+└── tests/                      # Automated test suite (86 tests)
     ├── conftest.py             # Pytest fixtures: in-memory DB, test clients, faker
     ├── utils.py                # Test helper functions (user factory)
     ├── homebanking_test.py     # Dashboard integration tests
@@ -223,6 +226,7 @@ itba_full_stack_back_fastapi/
     ├── branch-offices/         # Branch office endpoint tests
     ├── cards/                  # Card issuance & management tests
     ├── deposit/                # Deposit tests
+    ├── health/                 # Health check endpoint tests
     ├── loans/                  # Loan lifecycle tests
     └── transfers/              # Transfer transaction tests
 ```
@@ -356,6 +360,65 @@ The container is equipped with [`docker-entrypoint.sh`](docker-entrypoint.sh) wh
    docker inspect --format='{{json .State.Health}}' itbank-backend
    ```
 
+### Simulating Cold Starts with Docker
+
+In local development, `docker compose up` waits for the backend healthcheck (`depends_on: condition: service_healthy`) before starting the frontend, which makes every request feel instantaneous (`0ms` cold start). To reproduce the real production behavior (Vercel frontend live immediately while a sleeping Render backend + Neon DB wake up in ~30–60s) **without modifying `Dockerfile` or `docker-compose.yml`**:
+
+#### Option A: Zero-File Method (`--no-deps` / `stop` + Delayed Start)
+
+Run from the root `itba-fullstack-course/` directory:
+
+1. **Start only the database and frontend first** (bypassing `depends_on` so the frontend loads immediately while the backend is off):
+   ```bash
+   docker compose up -d db
+   docker compose up -d --no-deps frontend
+   ```
+   *(If all containers are already running, simply run `docker compose stop backend`.)*
+
+2. **Trigger a 25-second delayed backend startup and open the login page:**
+   ```bash
+   sleep 25 && docker compose up -d --no-deps backend
+   ```
+   Open `http://localhost:3000/login/iniciar-sesion` immediately (use an incognito window or clear `sessionStorage` if you opened `/` in the last 2 minutes):
+   - The frontend banner transitions into **"Despertando el servidor... Xs / ~60s"** with a live progress bar and keeps the submit button disabled safely.
+   - As soon as `backend` finishes starting, the next 5-second `/api/health` poll returns `200 OK`, the banner turns green (**"¡Servidor listo! Ya puedes ingresar."**), and login unlocks.
+
+3. **Test the 90s Timeout & Retry Flow:**
+   Keep the backend stopped (`docker compose stop backend`), wait 90 seconds on `/login/iniciar-sesion`, then start `backend` again and click **"Reintentar conexión"**.
+
+4. **Test Database Reconnection (`pool_pre_ping` & `pool_recycle`):**
+   While all services are running, restart PostgreSQL to simulate a dropped idle Neon connection:
+   ```bash
+   docker compose restart db
+   ```
+   Hit `GET /api/health` or log in again to verify SQLAlchemy recovers cleanly without 500 errors.
+
+#### Option B: Separate `docker-compose.coldstart.yml` Override File
+
+To automate a 35-second backend startup delay in a single command while leaving the happy-path `docker-compose.yml` untouched, create a separate `docker-compose.coldstart.yml` in `itba-fullstack-course/`:
+
+```yaml
+services:
+  backend:
+    entrypoint:
+      [
+        "sh",
+        "-c",
+        "echo 'Simulating 35s Render cold start...'; sleep 35; exec /app/docker-entrypoint.sh /app/.venv/bin/python3 -m uvicorn src.main:app --host=0.0.0.0 --port=8000",
+      ]
+
+  frontend:
+    depends_on:
+      backend:
+        condition: service_started
+```
+
+Run it with:
+```bash
+docker compose -f docker-compose.yml -f docker-compose.coldstart.yml up --build
+```
+Your regular `docker compose up` continues to run at full speed for happy-path development.
+
 ---
 
 ## 📚 API Documentation
@@ -371,6 +434,7 @@ FastAPI automatically generates interactive OpenAPI documentation:
 
 | Method | Endpoint | Description | Auth Required |
 | :--- | :--- | :--- | :---: |
+| **GET** | `/api/health` | Health check verifying API & database connectivity | No |
 | **POST** | `/api/auth/register` | Register user & provision primary checking account | No |
 | **POST** | `/api/auth/token` | Obtain JWT access token via OAuth2 password flow | No |
 | **GET** | `/api/itbank/branch-offices` | List all branch offices | No |
@@ -410,7 +474,7 @@ FastAPI automatically generates interactive OpenAPI documentation:
 
 ## 🧪 Testing & Coverage
 
-The test suite consists of **84 automated tests** covering all endpoints, authentication logic, transfer flows, and edge cases using an in-memory SQLite database (`sqlite://` with `StaticPool`).
+The test suite consists of **86 automated tests** covering all endpoints, authentication logic, transfer flows, health checks, and edge cases using an in-memory SQLite database (`sqlite://` with `StaticPool`).
 
 ### Running Tests
 
