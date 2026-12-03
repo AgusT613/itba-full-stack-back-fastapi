@@ -11,6 +11,7 @@ engine = create_engine(
     DATABASE_URL,
     connect_args=connect_args,
     pool_pre_ping=True if not is_sqlite else False,
+    **({"pool_recycle": 300} if not is_sqlite else {}),
 )
 
 
